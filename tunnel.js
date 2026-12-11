@@ -1,133 +1,251 @@
-const http   = require('http');
+'use strict';
+
 const net    = require('net');
 const dns    = require('dns');
+const http   = require('http');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
 
-const PORT          = 8080;
-const PHP_PORT      = 8081;
-const TUNNEL_SECRET = process.env.RELAY_SECRET || '314159265358979**//**';
+// ============================================================
+// é…ç½®
+// ============================================================
+const PORT = parseInt(process.env.PORT || '8080', 10);
+const TUNNEL_SECRET = process.env.RELAY_SECRET;
+if (!TUNNEL_SECRET) {
+  console.error('[fatal] RELAY_SECRET env var is required');
+  process.exit(1);
+}
 
-/* ============================================================
- * Æô¶¯ PHP ºó¶Ë
- * ¼ÓÈë PHP_CLI_SERVER_WORKERS »·¾³±äÁ¿£¬¿ªÆô 8 ¸ö Worker
- * ============================================================ */
-const php = spawn('php', ['-S', `127.0.0.1:${PHP_PORT}`, '-t', '/app'], { 
-    stdio: 'inherit',
-    env: { ...process.env, PHP_CLI_SERVER_WORKERS: '8' }
-});
+// è°ƒä¼˜å‚æ•°
+const UPSTREAM_CONNECT_TIMEOUT_MS = 10000;    // upstream å»ºè¿è¶…æ—¶
+const TCP_KEEPALIVE_MS            = 30000;    // TCP keepalive é—´éš”
+const DNS_CACHE_TTL_MS            = 60000;    // DNS ç¼“å­˜
+const MAX_HEAD_BYTES              = 64 * 1024; // upgrade å‰ç½®æ•°æ®ä¸Šé™
 
-php.on('exit', () => process.exit(1));
-process.on('SIGTERM', () => { php.kill(); process.exit(0); });
-process.on('SIGINT',  () => { php.kill(); process.exit(0); });
+// ============================================================
+// DNS ç¼“å­˜ï¼ˆé¿å…åŒ host åå¤æŸ¥è¯¢ï¼‰
+// ============================================================
+const dnsCache = new Map(); // host -> { addrs, expire }
 
+function resolveHost(host) {
+  const now = Date.now();
+  const c = dnsCache.get(host);
+  if (c && c.expire > now) return Promise.resolve(c.addrs);
+  return new Promise((resolve, reject) => {
+    dns.lookup(host, { all: true }, (err, addrs) => {
+      if (err) return reject(err);
+      dnsCache.set(host, { addrs, expire: now + DNS_CACHE_TTL_MS });
+      if (dnsCache.size > 1024) {
+        const t = Date.now();
+        for (const [k, v] of dnsCache) if (v.expire <= t) dnsCache.delete(k);
+      }
+      resolve(addrs);
+    });
+  });
+}
+
+// ============================================================
+// å·¥å…·
+// ============================================================
 function isPrivateIP(ip) {
   if (!ip) return true;
   const v4 = ip.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
   if (v4) {
     const a = +v4[1], b = +v4[2];
-    if (a===0||a===10||a===127) return true;
-    if (a===169 && b===254) return true;
-    if (a===172 && b>=16 && b<=31) return true;
-    if (a===192 && b===168) return true;
-    if (a>=224) return true;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a >= 224) return true;
     return false;
   }
   const l = ip.toLowerCase();
-  if (l==='::1'||l==='::') return true;
-  if (l.startsWith('fc')||l.startsWith('fd')) return true;
+  if (l === '::1' || l === '::') return true;
+  if (l.startsWith('fc') || l.startsWith('fd')) return true;
   if (l.startsWith('fe80')) return true;
+  if (l.startsWith('::ffff:')) return isPrivateIP(l.slice(7)); // IPv4-mapped
   return false;
 }
 
 function safeEq(a, b) {
-  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
   if (ba.length !== bb.length) return false;
   try { return crypto.timingSafeEqual(ba, bb); } catch { return false; }
 }
 
-/* ============================================================
- * ÆÕÍ¨ HTTP ÇëÇó·´Ïò´úÀíµ½ PHP (´¦Àí·ÇËíµÀÓòÃû)
- * ¼ÓÈë setNoDelay(true) ¹Ø±Õ Nagle Ëã·¨
- * ============================================================ */
-function proxyToPhp(req, res) {
-  if (req.socket) req.socket.setNoDelay(true);
-  if (res.socket) res.socket.setNoDelay(true);
-
-  const p = http.request({
-    hostname: '127.0.0.1', port: PHP_PORT,
-    path: req.url, method: req.method, headers: req.headers,
-  }, (r) => {
-    if (r.socket) r.socket.setNoDelay(true);
-    if (res.socket) res.socket.setNoDelay(true);
-    res.writeHead(r.statusCode, r.headers);
-    r.pipe(res);
-  });
-  p.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
-  req.pipe(p);
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
 }
 
+// ============================================================
+// HTTP serverï¼ˆåªæœåŠ¡ /tunnel upgradeï¼Œæ™®é€šè¯·æ±‚ 404ï¼‰
+// ============================================================
 const server = http.createServer((req, res) => {
-  proxyToPhp(req, res);
+  res.writeHead(404, { 'Content-Type': 'text/plain', 'Connection': 'close' });
+  res.end('relay: only /tunnel upgrade is supported\n');
 });
 
-/* ============================================================
- * TCP ËíµÀ£¨HTTP Upgrade 101 Switching Protocols£©
- * ÓÃÓÚ 2.c µÄ CONNECT ·½·¨£¬´¦Àí WebSocket »ò TCP ÂãÁ÷
- * ============================================================ */
+// æ¯ä¸ª TCP è¿æ¥ï¼šä½å»¶è¿Ÿ + keepalive
+server.on('connection', (sock) => {
+  sock.setNoDelay(true);
+  sock.setKeepAlive(true, TCP_KEEPALIVE_MS);
+});
+
+// ç»Ÿä¸€é”™è¯¯å“åº”
+function fail(sock, code, msg) {
+  try {
+    sock.write(
+      `HTTP/1.1 ${code} ${msg}\r\n` +
+      `Connection: close\r\n` +
+      `Content-Length: 0\r\n` +
+      `\r\n`
+    );
+  } catch {}
+  try { sock.destroy(); } catch {}
+}
+
+// ============================================================
+// /tunnel upgrade
+// ============================================================
 server.on('upgrade', (req, socket, head) => {
-  const u = new URL(req.url, 'http://x');
+  socket.setNoDelay(true);
+  socket.setKeepAlive(true, TCP_KEEPALIVE_MS);
+
+  let u;
+  try { u = new URL(req.url, 'http://x'); }
+  catch { return fail(socket, 400, 'Bad Request'); }
+
   if (!u.pathname.startsWith('/tunnel')) {
-    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-    return socket.destroy();
+    return fail(socket, 400, 'Bad Request');
   }
-  const sign = u.searchParams.get('sign') || '';
-  const host = u.searchParams.get('host') || '';
-  const port = parseInt(u.searchParams.get('port') || '443', 10);
+
+  // sign èµ° headerï¼Œä¸è¿› URLï¼Œé¿å…è¢«è¾¹ç¼˜/è®¿é—®æ—¥å¿—è®°å½•
+  const sign    = req.headers['x-relay-sign'] || '';
+  const host    = (u.searchParams.get('host') || '').trim();
+  const portStr = u.searchParams.get('port') || '443';
+  const port    = parseInt(portStr, 10);
 
   if (!safeEq(sign, TUNNEL_SECRET)) {
-    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-    return socket.destroy();
+    log('[tunnel] reject sign');
+    return fail(socket, 403, 'Forbidden');
   }
-  if (!host || !port || port < 1 || port > 65535) {
-    socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-    return socket.destroy();
+  if (!host || !/^[A-Za-z0-9_.\-]+$/.test(host) || host.length > 253) {
+    log('[tunnel] reject host', JSON.stringify(host));
+    return fail(socket, 400, 'Bad Request');
+  }
+  if (!Number.isFinite(port) || port < 1 || port > 65535) {
+    log('[tunnel] reject port', portStr);
+    return fail(socket, 400, 'Bad Request');
+  }
+  if (head.length > MAX_HEAD_BYTES) {
+    return fail(socket, 413, 'Payload Too Large');
   }
 
-  dns.lookup(host, { all: true }, (err, addrs) => {
-    if (err || !addrs || !addrs.length) {
-      socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
-      return socket.destroy();
-    }
+  resolveHost(host).then((addrs) => {
     const good = addrs.filter(a => !isPrivateIP(a.address));
     if (!good.length) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      return socket.destroy();
+      log('[tunnel] reject private', host);
+      return fail(socket, 403, 'Forbidden');
     }
 
-    const up = net.connect(port, good[0].address, () => {
-      console.log(`[tunnel] ${host}:${port} -> ${good[0].address}`);
+    const upstream = net.connect({
+      host: good[0].address,
+      port,
+      family: good[0].family,
+    });
+    upstream.setNoDelay(true);
+    upstream.setKeepAlive(true, TCP_KEEPALIVE_MS);
+
+    let connected = false;
+    let done      = false;
+    const start   = Date.now();
+
+    const connectTimer = setTimeout(() => {
+      if (connected) return;
+      log('[tunnel] connect timeout', `${host}:${port}`);
+      fail(socket, 504, 'Gateway Timeout');
+      cleanup('connect_timeout');
+    }, UPSTREAM_CONNECT_TIMEOUT_MS);
+
+    function cleanup(reason) {
+      if (done) return;
+      done = true;
+      clearTimeout(connectTimer);
+      if (connected) {
+        log('[tunnel] close',
+          `${host}:${port}`,
+          `up=${upstream.bytesWritten}`,
+          `down=${upstream.bytesRead}`,
+          `ms=${Date.now() - start}`,
+          `reason=${reason}`);
+      }
+      try { upstream.destroy(); } catch {}
+      try { socket.destroy(); } catch {}
+    }
+
+    socket.on('error', (e) => cleanup('client_error:' + (e.code || '')));
+    socket.on('close', ()   => cleanup('client_close'));
+    upstream.on('close', () => cleanup('upstream_close'));
+
+    upstream.on('error', (e) => {
+      if (!connected) {
+        fail(socket, 502, 'Bad Gateway');
+        cleanup('connect_error:' + (e.code || ''));
+      } else {
+        cleanup('upstream_error:' + (e.code || ''));
+      }
+    });
+
+    upstream.once('connect', () => {
+      if (done) return;
+      connected = true;
+      clearTimeout(connectTimer);
+
       socket.write(
         'HTTP/1.1 101 Switching Protocols\r\n' +
         'Upgrade: websocket\r\n' +
         'Connection: Upgrade\r\n' +
         '\r\n'
       );
-      if (head && head.length) up.write(head);
-      socket.pipe(up);
-      up.pipe(socket);
-      const kill = () => { try{up.destroy();}catch{} try{socket.destroy();}catch{} };
-      socket.on('error', kill); socket.on('close', kill);
-      up.on('error', kill);     up.on('close', kill);
+
+      if (head && head.length) upstream.write(head);
+
+      // pipe è‡ªå¸¦èƒŒå‹ï¼Œä¸æ‰‹åŠ¨ pump
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+
+      log('[tunnel] open',
+        `${host}:${port}`,
+        '->', good[0].address,
+        'ms=' + (Date.now() - start));
     });
-    up.setTimeout(0);
-    up.on('error', (e) => {
-      console.log(`[tunnel] upstream error ${host}: ${e.message}`);
-      try { socket.destroy(); } catch {}
-    });
+  }).catch((e) => {
+    log('[tunnel] dns error', host, e.code || '');
+    fail(socket, 502, 'Bad Gateway');
   });
 });
 
+// ============================================================
+// ä¼˜é›…é€€å‡º
+// ============================================================
+const activeSockets = new Set();
+server.on('connection', (s) => {
+  activeSockets.add(s);
+  s.on('close', () => activeSockets.delete(s));
+});
+
+function shutdown(sig) {
+  log(`[shutdown] ${sig}, active=${activeSockets.size}`);
+  server.close(() => process.exit(0));
+  for (const s of activeSockets) { try { s.destroy(); } catch {} }
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT',  () => shutdown('SIGINT'));
+
+// ============================================================
+// å¯åŠ¨
+// ============================================================
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`gateway on :${PORT} (php:${PHP_PORT})`);
+  log(`[relay] listening on :${PORT}`);
 });
