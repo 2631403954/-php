@@ -164,7 +164,7 @@ function fail(sock, code, msg) {
 // ============================================================
 // /tunnel 并发队列控制
 // ============================================================
-let activeTunnels = 25;
+let activeTunnels = 0;
 const MAX_TUNNELS = 150; // 最大并发隧道数，超过则排队，防止瞬间打满 Node 内存
 const tunnelQueue = [];
 
