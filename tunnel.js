@@ -27,7 +27,7 @@ const MAX_HEAD_BYTES              = 64 * 1024; // upgrade 前置数据上限
 const HIGH_WATER = parseInt(process.env.HIGH_WATER || (512 * 1024), 10);
 
 // ============================================================
-// DNS 缓存
+// DNS 缓存（避免同 host 反复查询）
 // ============================================================
 const dnsCache = new Map(); // host -> { addrs, expire }
 
@@ -162,6 +162,13 @@ function fail(sock, code, msg) {
 }
 
 // ============================================================
+// /tunnel 并发队列控制
+// ============================================================
+let activeTunnels = 0;
+const MAX_TUNNELS = 100; // 最大并发隧道数，超过则排队，防止瞬间打满 Node 内存
+const tunnelQueue = [];
+
+// ============================================================
 // /tunnel upgrade
 // ============================================================
 server.on('upgrade', (req, socket, head) => {
@@ -198,89 +205,118 @@ server.on('upgrade', (req, socket, head) => {
     return fail(socket, 413, 'Payload Too Large');
   }
 
-  resolveHost(host).then((addrs) => {
-    const good = addrs.filter(a => !isPrivateIP(a.address));
-    if (!good.length) {
-      log('[tunnel] reject private', host);
-      return fail(socket, 403, 'Forbidden');
+  // ==========================================
+  // 实际执行隧道的函数（带并发槽位管理）
+  // ==========================================
+  function processTunnel() {
+    activeTunnels++;
+    let slotReleased = false;
+
+    // 确保并发槽位只释放一次，并唤醒队列
+    function releaseSlot() {
+      if (slotReleased) return;
+      slotReleased = true;
+      activeTunnels--;
+      if (tunnelQueue.length > 0) {
+        setImmediate(tunnelQueue.shift());
+      }
     }
 
-    const upstream = net.connect({
-      host: good[0].address,
-      port,
-      family: good[0].family,
-      highWaterMark: HIGH_WATER,
-    });
-    upstream.setNoDelay(true);
-    upstream.setKeepAlive(true, TCP_KEEPALIVE_MS);
+    resolveHost(host).then((addrs) => {
+      const good = addrs.filter(a => !isPrivateIP(a.address));
+      if (!good.length) {
+        releaseSlot();
+        log('[tunnel] reject private', host);
+        return fail(socket, 403, 'Forbidden');
+      }
 
-    let connected = false;
-    let done      = false;
-    const start   = Date.now();
+      const upstream = net.connect({
+        host: good[0].address,
+        port,
+        family: good[0].family,
+        highWaterMark: HIGH_WATER,
+      });
+      upstream.setNoDelay(true);
+      upstream.setKeepAlive(true, TCP_KEEPALIVE_MS);
 
-    const connectTimer = setTimeout(() => {
-      if (connected) return;
-      log('[tunnel] connect timeout', `${host}:${port}`);
-      fail(socket, 504, 'Gateway Timeout');
-      cleanup('connect_timeout');
-    }, UPSTREAM_CONNECT_TIMEOUT_MS);
+      let connected = false;
+      let done      = false;
+      const start   = Date.now();
 
-    function cleanup(reason) {
-      if (done) return;
-      done = true;
-      clearTimeout(connectTimer);
-      if (connected) {
-        log('[tunnel] close',
+      const connectTimer = setTimeout(() => {
+        if (connected) return;
+        log('[tunnel] connect timeout', `${host}:${port}`);
+        fail(socket, 504, 'Gateway Timeout');
+        cleanup('connect_timeout');
+      }, UPSTREAM_CONNECT_TIMEOUT_MS);
+
+      function cleanup(reason) {
+        if (done) return;
+        done = true;
+        clearTimeout(connectTimer);
+        
+        releaseSlot(); // 任务结束，释放并发槽位
+
+        if (connected) {
+          log('[tunnel] close',
+            `${host}:${port}`,
+            `up=${upstream.bytesWritten}`,
+            `down=${upstream.bytesRead}`,
+            `ms=${Date.now() - start}`,
+            `reason=${reason}`);
+        }
+        try { upstream.destroy(); } catch {}
+        try { socket.destroy(); } catch {}
+      }
+
+      socket.on('error', (e) => cleanup('client_error:' + (e.code || '')));
+      socket.on('close', ()   => cleanup('client_close'));
+      upstream.on('close', () => cleanup('upstream_close'));
+
+      upstream.on('error', (e) => {
+        if (!connected) {
+          fail(socket, 502, 'Bad Gateway');
+          cleanup('connect_error:' + (e.code || ''));
+        } else {
+          cleanup('upstream_error:' + (e.code || ''));
+        }
+      });
+
+      upstream.once('connect', () => {
+        if (done) return;
+        connected = true;
+        clearTimeout(connectTimer);
+
+        socket.write(
+          'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          '\r\n'
+        );
+
+        if (head && head.length) upstream.write(head);
+
+        socket.pipe(upstream);
+        upstream.pipe(socket);
+
+        log('[tunnel] open',
           `${host}:${port}`,
-          `up=${upstream.bytesWritten}`,
-          `down=${upstream.bytesRead}`,
-          `ms=${Date.now() - start}`,
-          `reason=${reason}`);
-      }
-      try { upstream.destroy(); } catch {}
-      try { socket.destroy(); } catch {}
-    }
-
-    socket.on('error', (e) => cleanup('client_error:' + (e.code || '')));
-    socket.on('close', ()   => cleanup('client_close'));
-    upstream.on('close', () => cleanup('upstream_close'));
-
-    upstream.on('error', (e) => {
-      if (!connected) {
-        fail(socket, 502, 'Bad Gateway');
-        cleanup('connect_error:' + (e.code || ''));
-      } else {
-        cleanup('upstream_error:' + (e.code || ''));
-      }
+          '->', good[0].address,
+          'ms=' + (Date.now() - start));
+      });
+    }).catch((e) => {
+      releaseSlot();
+      log('[tunnel] dns error', host, e.code || '');
+      fail(socket, 502, 'Bad Gateway');
     });
+  }
 
-    upstream.once('connect', () => {
-      if (done) return;
-      connected = true;
-      clearTimeout(connectTimer);
-
-      socket.write(
-        'HTTP/1.1 101 Switching Protocols\r\n' +
-        'Upgrade: websocket\r\n' +
-        'Connection: Upgrade\r\n' +
-        '\r\n'
-      );
-
-      if (head && head.length) upstream.write(head);
-
-      // pipe 自带背压
-      socket.pipe(upstream);
-      upstream.pipe(socket);
-
-      log('[tunnel] open',
-        `${host}:${port}`,
-        '->', good[0].address,
-        'ms=' + (Date.now() - start));
-    });
-  }).catch((e) => {
-    log('[tunnel] dns error', host, e.code || '');
-    fail(socket, 502, 'Bad Gateway');
-  });
+  // 进入限流队列或立即执行
+  if (activeTunnels >= MAX_TUNNELS) {
+    tunnelQueue.push(processTunnel);
+  } else {
+    processTunnel();
+  }
 });
 
 // ============================================================
