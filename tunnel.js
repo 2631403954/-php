@@ -21,8 +21,13 @@ const TCP_KEEPALIVE_MS            = 30000;    // TCP keepalive 间隔
 const DNS_CACHE_TTL_MS            = 60000;    // DNS 缓存
 const MAX_HEAD_BYTES              = 64 * 1024; // upgrade 前置数据上限
 
+// 应用层 highWaterMark：默认 16KB → 512KB
+// 高 RTT 下减少事件循环调度次数，提高单连接吞吐
+// 内存代价：每连接约 2×512KB
+const HIGH_WATER = parseInt(process.env.HIGH_WATER || (512 * 1024), 10);
+
 // ============================================================
-// DNS 缓存（避免同 host 反复查询）
+// DNS 缓存
 // ============================================================
 const dnsCache = new Map(); // host -> { addrs, expire }
 
@@ -74,15 +79,67 @@ function safeEq(a, b) {
 }
 
 function log(...args) {
-  console.log(new Date().toISOString(), ...args);
+  console.log(Date.now(), ...args);
 }
 
 // ============================================================
-// HTTP server（只服务 /tunnel upgrade，普通请求 404）
+// /speedtest：产生指定字节数的下行数据
+//   GET /speedtest?bytes=50000000
 // ============================================================
-const server = http.createServer((req, res) => {
+const SPEEDTEST_CHUNK   = 64 * 1024;              // 64KB / 块
+const SPEEDTEST_DEFAULT = 50 * 1024 * 1024;       // 默认 50MB
+const SPEEDTEST_MAX     = 1024 * 1024 * 1024;     // 上限 1GB
+const SPEEDTEST_BUF     = Buffer.alloc(SPEEDTEST_CHUNK, 0x41); // 复用 'A' 填充
+
+function handleSpeedtest(req, res, u) {
+  let bytes = parseInt(u.searchParams.get('bytes') || '0', 10);
+  if (!Number.isFinite(bytes) || bytes <= 0) bytes = SPEEDTEST_DEFAULT;
+  if (bytes > SPEEDTEST_MAX) bytes = SPEEDTEST_MAX;
+
+  res.writeHead(200, {
+    'Content-Type':   'application/octet-stream',
+    'Content-Length': bytes,
+    'Cache-Control':  'no-store',
+    'Connection':     'close',
+  });
+
+  if (req.method === 'HEAD') { res.end(); return; }
+
+  let remaining = bytes;
+  const start = Date.now();
+
+  function writeNext() {
+    while (remaining > 0) {
+      const n = remaining >= SPEEDTEST_CHUNK ? SPEEDTEST_CHUNK : remaining;
+      remaining -= n;
+      const ok = (n === SPEEDTEST_CHUNK)
+        ? res.write(SPEEDTEST_BUF)
+        : res.write(SPEEDTEST_BUF.subarray(0, n));
+      if (!ok) { res.once('drain', writeNext); return; } // 背压
+    }
+    res.end(() => {
+      const ms   = Date.now() - start;
+      const mbps = (bytes * 8 / 1e6) / (ms / 1000);
+      log(`[speedtest] ${bytes} bytes in ${ms}ms = ${mbps.toFixed(2)} Mbps`);
+    });
+  }
+  writeNext();
+}
+
+// ============================================================
+// HTTP server
+// ============================================================
+const server = http.createServer({ highWaterMark: HIGH_WATER }, (req, res) => {
+  let u;
+  try { u = new URL(req.url, 'http://x'); }
+  catch { res.writeHead(400); return res.end(); }
+
+  if (u.pathname === '/speedtest') {
+    return handleSpeedtest(req, res, u);
+  }
+
   res.writeHead(404, { 'Content-Type': 'text/plain', 'Connection': 'close' });
-  res.end('relay: only /tunnel upgrade is supported\n');
+  res.end('relay: only /tunnel and /speedtest are supported\n');
 });
 
 // 每个 TCP 连接：低延迟 + keepalive
@@ -119,7 +176,7 @@ server.on('upgrade', (req, socket, head) => {
     return fail(socket, 400, 'Bad Request');
   }
 
-  // sign 走 header，不进 URL，避免被边缘/访问日志记录
+  // sign 走 header，不进 URL
   const sign    = req.headers['x-relay-sign'] || '';
   const host    = (u.searchParams.get('host') || '').trim();
   const portStr = u.searchParams.get('port') || '443';
@@ -152,6 +209,7 @@ server.on('upgrade', (req, socket, head) => {
       host: good[0].address,
       port,
       family: good[0].family,
+      highWaterMark: HIGH_WATER,
     });
     upstream.setNoDelay(true);
     upstream.setKeepAlive(true, TCP_KEEPALIVE_MS);
@@ -210,7 +268,7 @@ server.on('upgrade', (req, socket, head) => {
 
       if (head && head.length) upstream.write(head);
 
-      // pipe 自带背压，不手动 pump
+      // pipe 自带背压
       socket.pipe(upstream);
       upstream.pipe(socket);
 
@@ -247,5 +305,6 @@ process.on('SIGINT',  () => shutdown('SIGINT'));
 // 启动
 // ============================================================
 server.listen(PORT, '0.0.0.0', () => {
-  log(`[relay] listening on :${PORT}`);
+  log(`[relay] listening on :${PORT}, highWater=${HIGH_WATER}`);
+  log(`[relay] speedtest: GET /speedtest?bytes=50000000`);
 });
