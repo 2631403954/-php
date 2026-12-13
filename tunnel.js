@@ -21,13 +21,13 @@ const TCP_KEEPALIVE_MS            = 30000;    // TCP keepalive 间隔
 const DNS_CACHE_TTL_MS            = 60000;    // DNS 缓存
 const MAX_HEAD_BYTES              = 64 * 1024; // upgrade 前置数据上限
 
-// 应用层 highWaterMark：默认 16KB → 512KB
-// 高 RTT 下减少事件循环调度次数，提高单连接吞吐
-// 内存代价：每连接约 2×512KB
-const HIGH_WATER = parseInt(process.env.HIGH_WATER || (512 * 1024), 10);
+// [关键调优] 降低 highWaterMark，解决锯齿状掉速
+// 过大的缓冲（如 1MB）会导致 TCP 突发丢包，引起速度断崖。
+// 64KB 正好匹配底层缓冲，让数据流更平滑、匀速。
+const HIGH_WATER = parseInt(process.env.HIGH_WATER || (64 * 1024), 10);
 
 // ============================================================
-// DNS 缓存（避免同 host 反复查询）
+// DNS 缓存
 // ============================================================
 const dnsCache = new Map(); // host -> { addrs, expire }
 
@@ -84,12 +84,11 @@ function log(...args) {
 
 // ============================================================
 // /speedtest：产生指定字节数的下行数据
-//   GET /speedtest?bytes=50000000
 // ============================================================
-const SPEEDTEST_CHUNK   = 64 * 1024;              // 64KB / 块
-const SPEEDTEST_DEFAULT = 50 * 1024 * 1024;       // 默认 50MB
-const SPEEDTEST_MAX     = 1024 * 1024 * 1024;     // 上限 1GB
-const SPEEDTEST_BUF     = Buffer.alloc(SPEEDTEST_CHUNK, 0x41); // 复用 'A' 填充
+const SPEEDTEST_CHUNK   = 64 * 1024;
+const SPEEDTEST_DEFAULT = 50 * 1024 * 1024;
+const SPEEDTEST_MAX     = 1024 * 1024 * 1024;
+const SPEEDTEST_BUF     = Buffer.alloc(SPEEDTEST_CHUNK, 0x41);
 
 function handleSpeedtest(req, res, u) {
   let bytes = parseInt(u.searchParams.get('bytes') || '0', 10);
@@ -165,7 +164,7 @@ function fail(sock, code, msg) {
 // /tunnel 并发队列控制
 // ============================================================
 let activeTunnels = 0;
-const MAX_TUNNELS = 150; // 最大并发隧道数，超过则排队，防止瞬间打满 Node 内存
+const MAX_TUNNELS = 100;
 const tunnelQueue = [];
 
 // ============================================================
@@ -183,7 +182,6 @@ server.on('upgrade', (req, socket, head) => {
     return fail(socket, 400, 'Bad Request');
   }
 
-  // sign 走 header，不进 URL
   const sign    = req.headers['x-relay-sign'] || '';
   const host    = (u.searchParams.get('host') || '').trim();
   const portStr = u.searchParams.get('port') || '443';
@@ -205,14 +203,10 @@ server.on('upgrade', (req, socket, head) => {
     return fail(socket, 413, 'Payload Too Large');
   }
 
-  // ==========================================
-  // 实际执行隧道的函数（带并发槽位管理）
-  // ==========================================
   function processTunnel() {
     activeTunnels++;
     let slotReleased = false;
 
-    // 确保并发槽位只释放一次，并唤醒队列
     function releaseSlot() {
       if (slotReleased) return;
       slotReleased = true;
@@ -255,7 +249,7 @@ server.on('upgrade', (req, socket, head) => {
         done = true;
         clearTimeout(connectTimer);
         
-        releaseSlot(); // 任务结束，释放并发槽位
+        releaseSlot(); 
 
         if (connected) {
           log('[tunnel] close',
@@ -311,7 +305,6 @@ server.on('upgrade', (req, socket, head) => {
     });
   }
 
-  // 进入限流队列或立即执行
   if (activeTunnels >= MAX_TUNNELS) {
     tunnelQueue.push(processTunnel);
   } else {
