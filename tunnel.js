@@ -21,10 +21,13 @@ const TCP_KEEPALIVE_MS            = 30000;    // TCP keepalive 间隔
 const DNS_CACHE_TTL_MS            = 60000;    // DNS 缓存
 const MAX_HEAD_BYTES              = 64 * 1024; // upgrade 前置数据上限
 
-// [关键调优] 降低 highWaterMark，解决锯齿状掉速
-// 过大的缓冲（如 1MB）会导致 TCP 突发丢包，引起速度断崖。
-// 64KB 正好匹配底层缓冲，让数据流更平滑、匀速。
-const HIGH_WATER = parseInt(process.env.HIGH_WATER || (64 * 1024), 10);
+// [关键调优] HIGH_WATER 恢复到 512KB
+// 原因：RTT 约 280ms 时，单条流要维持 1~2 MB/s 需要 ~300~560 KB 在途数据。
+// 之前为了削锯齿调到 64KB，导致单流一旦丢包 cwnd 塌缩就再也起不来（30KB/s 锁死）。
+// 内存核算：100 并发 × 2 socket × 512KB × ~1.5 = ~150MB
+//          + Node 基础 ~60MB = ~210MB，在 256MB 预算内。
+// 如需进一步压缩内存：Railway 环境变量设 HIGH_WATER=393216（384KB）。
+const HIGH_WATER = parseInt(process.env.HIGH_WATER || (512 * 1024), 10);
 
 // ============================================================
 // DNS 缓存
@@ -84,6 +87,7 @@ function log(...args) {
 
 // ============================================================
 // /speedtest：产生指定字节数的下行数据
+//   GET /speedtest?bytes=50000000
 // ============================================================
 const SPEEDTEST_CHUNK   = 64 * 1024;
 const SPEEDTEST_DEFAULT = 50 * 1024 * 1024;
@@ -114,7 +118,7 @@ function handleSpeedtest(req, res, u) {
       const ok = (n === SPEEDTEST_CHUNK)
         ? res.write(SPEEDTEST_BUF)
         : res.write(SPEEDTEST_BUF.subarray(0, n));
-      if (!ok) { res.once('drain', writeNext); return; } // 背压
+      if (!ok) { res.once('drain', writeNext); return; }
     }
     res.end(() => {
       const ms   = Date.now() - start;
@@ -147,7 +151,6 @@ server.on('connection', (sock) => {
   sock.setKeepAlive(true, TCP_KEEPALIVE_MS);
 });
 
-// 统一错误响应
 function fail(sock, code, msg) {
   try {
     sock.write(
@@ -161,7 +164,7 @@ function fail(sock, code, msg) {
 }
 
 // ============================================================
-// /tunnel 并发队列控制
+// /tunnel 并发队列
 // ============================================================
 let activeTunnels = 0;
 const MAX_TUNNELS = 100;
@@ -248,8 +251,7 @@ server.on('upgrade', (req, socket, head) => {
         if (done) return;
         done = true;
         clearTimeout(connectTimer);
-        
-        releaseSlot(); 
+        releaseSlot();
 
         if (connected) {
           log('[tunnel] close',
@@ -258,15 +260,19 @@ server.on('upgrade', (req, socket, head) => {
             `down=${upstream.bytesRead}`,
             `ms=${Date.now() - start}`,
             `reason=${reason}`);
+          // 已建连：优雅关闭，把剩余数据发出去后再断
+          try { socket.destroySoon(); } catch {}
+          try { upstream.destroySoon(); } catch {}
+        } else {
+          // 建连阶段：直接销毁
+          try { upstream.destroy(); } catch {}
+          try { socket.destroy(); } catch {}
         }
-        try { upstream.destroy(); } catch {}
-        try { socket.destroy(); } catch {}
       }
 
       socket.on('error', (e) => cleanup('client_error:' + (e.code || '')));
       socket.on('close', ()   => cleanup('client_close'));
       upstream.on('close', () => cleanup('upstream_close'));
-
       upstream.on('error', (e) => {
         if (!connected) {
           fail(socket, 502, 'Bad Gateway');
